@@ -123,10 +123,22 @@ pub async fn verify_prefix_location_unchanged(
         }
         // Check if the path in the file aligns with the current path.
         Ok(p) if prefix_file.starts_with(&p) => Ok(()),
+        // The paths can differ while pointing to the same directory, e.g. when
+        // `.pixi/envs` is a symlink to the directory the environment was
+        // installed in.
+        Ok(p) if resolves_into(&prefix_file, Path::new(&p)) => Ok(()),
         Ok(p) => {
             let path = Path::new(&p);
             prefix_location_changed(environment_dir, path.parent().unwrap_or(path)).await
         }
+    }
+}
+
+/// Returns true if `path` lies inside `dir` after resolving symlinks in both.
+fn resolves_into(path: &Path, dir: &Path) -> bool {
+    match (dunce::canonicalize(path), dunce::canonicalize(dir)) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
     }
 }
 
@@ -1573,5 +1585,25 @@ mod tests {
             Some(&42),
             "the rest of the marker was lost with the unreadable requirement"
         );
+    }
+
+    /// An environment reached through a symlinked `.pixi/envs` has not moved:
+    /// its files are still where they were installed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prefix_location_through_symlinked_envs_dir_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installed_envs = tmp.path().join("installed").join("envs");
+        let installed_env = installed_envs.join("default");
+        fs_err::create_dir_all(installed_env.join(consts::CONDA_META_DIR)).unwrap();
+        conda_metadata::create_prefix_location_file(&installed_env).unwrap();
+
+        let linked_envs = tmp.path().join("checkout").join(".pixi").join("envs");
+        fs_err::create_dir_all(linked_envs.parent().unwrap()).unwrap();
+        fs_err::os::unix::fs::symlink(&installed_envs, &linked_envs).unwrap();
+
+        verify_prefix_location_unchanged(&linked_envs.join("default"))
+            .await
+            .expect("an environment reached through a symlink has not moved");
     }
 }
