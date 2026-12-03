@@ -14,6 +14,7 @@ from inline_snapshot import snapshot
 
 from .common import (
     ALL_PLATFORMS,
+    ANSI_ESCAPE_PATTERN,
     CONDA_FORGE_CHANNEL,
     CURRENT_PLATFORM,
     EMPTY_BOILERPLATE_PROJECT,
@@ -58,6 +59,24 @@ def test_pixi_broken_output_pipe(pixi: Path) -> None:
     finally:
         os.close(write_fd)
     assert error_result.returncode == ExitCode.INCORRECT_USAGE
+
+
+def test_color_flag_applies_to_help(pixi: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Help is printed from clap's parse error path, which used to ignore `--color`.
+
+    Regression test for https://github.com/prefix-dev/pixi/issues/1954.
+    """
+    for variable in ["FORCE_COLOR", "NO_COLOR", "PIXI_COLOR", "CLICOLOR", "CLICOLOR_FORCE"]:
+        monkeypatch.delenv(variable, raising=False)
+
+    for color_args in [["--color", "always"], ["--color=always"]]:
+        output = verify_cli_command([pixi, *color_args, "help", "add"])
+        assert ANSI_ESCAPE_PATTERN.search(output.stdout), color_args
+
+    # The flag takes precedence over `PIXI_COLOR`, and `NO_COLOR` over the flag.
+    for color, env in [("never", {"PIXI_COLOR": "always"}), ("always", {"NO_COLOR": "1"})]:
+        output = verify_cli_command([pixi, "--color", color, "help", "add"], env=env)
+        assert not ANSI_ESCAPE_PATTERN.search(output.stdout), env
 
 
 @pytest.mark.slow

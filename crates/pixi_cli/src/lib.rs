@@ -258,7 +258,9 @@ pub async fn execute() -> miette::Result<ExitCode> {
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(error) => {
-            set_console_colors(None);
+            // Help and argument errors take this path, so `--color` has to be
+            // read from the raw arguments.
+            set_console_colors(color_from_args(env::args_os()).as_ref());
             let exit_code = process_exit::exit_code_from_code(error.exit_code());
             crate::shared::stdout::ignore_broken_pipe(error.print()).into_diagnostic()?;
             return Ok(exit_code);
@@ -443,7 +445,8 @@ pub enum ColorOutput {
 /// Applies the color choice to `console` and to clap's help and error output.
 ///
 /// `color` is the parsed `--color` or `PIXI_COLOR`. Without it, e.g. when
-/// printing help or an argument error, `PIXI_COLOR` is read directly.
+/// printing help or an argument error without `--color`, `PIXI_COLOR` is read
+/// directly.
 fn set_console_colors(color: Option<&ColorOutput>) {
     // Honor FORCE_COLOR and NO_COLOR environment variables.
     // Those take precedence over the CLI flag and PIXI_COLOR
@@ -512,11 +515,34 @@ pub fn get_styles() -> clap::builder::Styles {
         .placeholder(Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightCyan))))
 }
 
+/// The last valid `--color` value in `args`, for when clap fails to parse them.
+fn color_from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<ColorOutput> {
+    let mut args = args.into_iter();
+    let mut color = None;
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        let value = if arg == "--" {
+            break;
+        } else if arg == "--color" {
+            args.next()
+                .map(|value| value.to_string_lossy().into_owned())
+        } else if let Some(value) = arg.strip_prefix("--color=") {
+            Some(value.to_owned())
+        } else {
+            continue;
+        };
+        if let Some(value) = value.and_then(|value| ColorOutput::from_str(&value, false).ok()) {
+            color = Some(value);
+        }
+    }
+    color
+}
+
 /// Print all installed commands (built-in and external extensions)
 fn print_installed_commands() {
     use std::collections::BTreeMap;
 
-    let use_colors = console::colors_enabled_stderr();
+    let use_colors = console::colors_enabled();
 
     // Header
     if use_colors {
