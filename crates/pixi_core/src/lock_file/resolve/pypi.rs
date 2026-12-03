@@ -69,6 +69,7 @@ use crate::{
     lock_file::{
         CondaPrefixUpdater, LockedPypiRecords, PixiRecordsByName, PypiPackageIdentifier,
         outdated::PypiEnvironmentBuildCache,
+        package_identifier::ConversionError as PypiIdentifierError,
         records_by_name::HasNameVersion,
         resolve::{
             build_dispatch::{LazyBuildDispatch, LazyBuildDispatchError, UvBuildDispatchParams},
@@ -178,7 +179,8 @@ pub enum SolveError {
     Locking(#[from] LockPypiPackagesError),
 
     #[error("failed to extract python packages from conda metadata")]
-    CondaPythonPackages(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[diagnostic(forward(0))]
+    CondaPythonPackages(#[source] PypiIdentifierError),
 
     #[error("no Python interpreter found in the dependencies")]
     #[diagnostic(help("Try `pixi add python`."))]
@@ -387,15 +389,15 @@ pub async fn resolve_pypi(
                 },
             )
         })
-        .map_ok(|(record, p)| {
+        .map(|identifier| {
+            let (record, p) = identifier?;
             Ok((
-                uv_normalize::PackageName::from_str(p.name.as_normalized().as_ref())?,
+                to_uv_normalize(p.name.as_normalized())?,
                 (record.clone(), p),
             ))
         })
-        .collect::<Result<Result<HashMap<_, _>, uv_normalize::InvalidNameError>, _>>()
-        .map_err(|e| SolveError::CondaPythonPackages(Box::new(e)))?
-        .map_err(|e| SolveError::CondaPythonPackages(Box::new(e)))?;
+        .collect::<Result<HashMap<_, _>, PypiIdentifierError>>()
+        .map_err(SolveError::CondaPythonPackages)?;
 
     if !conda_python_packages.is_empty() {
         tracing::info!(
@@ -1570,6 +1572,31 @@ mod tests {
             rendered.contains("check your network connection or proxy configuration"),
             "should contain actionable help text, got:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn test_non_pep440_conda_version_diagnostic_names_the_conda_package() {
+        use std::str::FromStr;
+
+        use super::*;
+        use pixi_test_utils::format_diagnostic;
+        use rattler_conda_types::{PackageRecord, PackageUrl};
+
+        let mut record = PackageRecord::new(
+            "gtsam".parse().unwrap(),
+            "4.3deva1"
+                .parse::<rattler_conda_types::VersionWithSource>()
+                .unwrap(),
+            rattler_conda_types::package::BuildString::new_unchecked("py314h96be06c_0"),
+        );
+        record.purls = Some([PackageUrl::from_str("pkg:pypi/gtsam").unwrap()].into());
+
+        let error = PypiPackageIdentifier::from_package_record(&record).unwrap_err();
+        insta::assert_snapshot!(format_diagnostic(&SolveError::CondaPythonPackages(error)), @r"
+        × failed to extract python packages from conda metadata
+        ╰─▶ version '4.3deva1' of conda package 'gtsam' is not a valid python version
+        help: pixi maps 'gtsam' to a PyPI package, which requires a PEP 440 version. If it is not a PyPI package, set `gtsam = false` in the `mapping` of its channel in `conda-pypi-map`
+        ");
     }
 
     #[test]

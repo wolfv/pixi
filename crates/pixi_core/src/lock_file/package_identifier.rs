@@ -1,3 +1,4 @@
+use miette::Diagnostic;
 use pixi_uv_conversions::{
     ConversionError as PixiConversionError, to_normalize, to_uv_normalize, to_uv_version,
 };
@@ -39,7 +40,7 @@ impl PypiPackageIdentifier {
         let mut result = Vec::new();
         if let Some(purls) = &record.purls {
             for purl in purls.iter() {
-                if let Some(entry) = Self::convert_from_purl(purl, &record.version.as_str())? {
+                if let Some(entry) = Self::convert_from_purl(purl, record)? {
                     result.push(entry);
                 }
             }
@@ -120,35 +121,41 @@ impl PypiPackageIdentifier {
         Ok(())
     }
 
-    /// Tries to construct an instance from a generic PURL.
+    /// Tries to construct an instance from a generic PURL of the conda
+    /// package `record`.
     ///
-    /// The `fallback_version` is used if the PURL does not contain a version.
+    /// The version of `record` is used if the PURL does not contain a version.
     pub(crate) fn convert_from_purl(
         package_url: &PackageUrl,
-        fallback_version: &str,
+        record: &PackageRecord,
     ) -> Result<Option<Self>, ConversionError> {
         if package_url.package_type() == "pypi" {
-            Self::from_pypi_purl(package_url, fallback_version).map(Some)
+            Self::from_pypi_purl(package_url, record).map(Some)
         } else {
             Ok(None)
         }
     }
 
-    /// Constructs a new instance from a PyPI package URL.
+    /// Constructs a new instance from a PyPI package URL of the conda package
+    /// `record`.
     ///
-    /// The `fallback_version` is used if the PURL does not contain a version.
+    /// The version of `record` is used if the PURL does not contain a version.
     pub(crate) fn from_pypi_purl(
         package_url: &PackageUrl,
-        fallback_version: &str,
+        record: &PackageRecord,
     ) -> Result<Self, ConversionError> {
         assert_eq!(package_url.package_type(), "pypi");
         let name = package_url.name();
         let name = uv_normalize::PackageName::from_str(name)
             .map_err(|e| ConversionError::PackageName(name.to_string(), e))?;
 
-        let version_str = package_url.version().unwrap_or(fallback_version);
-        let version = pep440_rs::Version::from_str(version_str)
-            .map_err(|_| ConversionError::Version(version_str.to_string()))?;
+        let fallback_version = record.version.as_str();
+        let version_str = package_url.version().unwrap_or(&fallback_version);
+        let version =
+            pep440_rs::Version::from_str(version_str).map_err(|_| ConversionError::Version {
+                package: record.name.as_source().to_string(),
+                version: version_str.to_string(),
+            })?;
 
         // TODO: We can't really tell which python extras are enabled from a PURL.
         let extras = HashSet::new();
@@ -225,13 +232,16 @@ impl PypiPackageIdentifier {
     }
 }
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Diagnostic)]
 pub enum ConversionError {
     #[error("'{0}' is not a valid python package name")]
     PackageName(String, #[source] InvalidNameError),
 
-    #[error("'{0}' is not a valid python version")]
-    Version(String),
+    #[error("version '{version}' of conda package '{package}' is not a valid python version")]
+    #[diagnostic(help(
+        "pixi maps '{package}' to a PyPI package, which requires a PEP 440 version. If it is not a PyPI package, set `{package} = false` in the `mapping` of its channel in `conda-pypi-map`"
+    ))]
+    Version { package: String, version: String },
     // #[error("'{0}' is not a valid python extra")]
     // Extra(String),
     #[error(transparent)]
