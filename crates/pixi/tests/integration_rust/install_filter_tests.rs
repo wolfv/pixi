@@ -225,3 +225,52 @@ async fn install_subset_e2e_skip_with_deps() {
     assert!(!is_conda_package_installed(&prefix, "dummy-b").await);
     assert!(is_conda_package_installed(&prefix, "dummy-a").await);
 }
+
+/// A filtered install must not leave a fingerprint that makes an install with
+/// another filter take the up-to-date fast path (#7561).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn install_with_other_filter_installs_missing_packages() {
+    use std::path::{Path, PathBuf};
+
+    use url::Url;
+
+    // dummy-a depends on dummy-c, dummy-g depends on dummy-b
+    let platform = Subdir::current().unwrap_or(Subdir::NoArch);
+    let channel_path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data/channels/channels/dummy_channel_1");
+    let channel_path = fs_err::canonicalize(channel_path).expect("canonicalize channel path");
+    let channel_url = Url::from_directory_path(&channel_path).expect("valid file url");
+    let manifest = format!(
+        r#"
+        [project]
+        name = "e2e-install-filter-fingerprint"
+        channels = ["{channel_url}"]
+        platforms = ["{platform}"]
+
+        [dependencies]
+        dummy-a = "*"
+        dummy-g = "*"
+        "#,
+    );
+
+    let pixi = PixiControl::from_manifest(&manifest).expect("cannot instantiate pixi project");
+    pixi.update_lock_file().await.unwrap();
+    let prefix = pixi.default_env_path().unwrap();
+
+    pixi.install()
+        .with_frozen()
+        .with_only_package(vec!["dummy-a".into()])
+        .await
+        .unwrap();
+    assert!(is_conda_package_installed(&prefix, "dummy-a").await);
+    assert!(!is_conda_package_installed(&prefix, "dummy-b").await);
+
+    // Skipping only dummy-g still needs dummy-b, which the previous install left out
+    pixi.install()
+        .with_frozen()
+        .with_skipped(vec!["dummy-g".into()])
+        .await
+        .unwrap();
+    assert!(is_conda_package_installed(&prefix, "dummy-b").await);
+    assert!(!is_conda_package_installed(&prefix, "dummy-g").await);
+}

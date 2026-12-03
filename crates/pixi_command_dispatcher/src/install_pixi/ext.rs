@@ -3,7 +3,11 @@
 //! [`SourceBuildKey`], then (b) running the
 //! rattler prefix installer over the resulting binary set.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// How often to warn while blocked on a peer's install lock.
 const INSTALL_LOCK_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
@@ -231,9 +235,13 @@ async fn install_inner(
     }
 
     // Fingerprint of what will land in the prefix, using each record's
-    // checksum or package identity without file I/O.
-    let installed_fingerprint =
-        pixi_utils::EnvironmentFingerprint::compute(binary_records.iter().map(|arc| arc.as_ref()));
+    // checksum or package identity without file I/O. Keyed on the ignored
+    // packages too, so the fast path below can't mistake an install with
+    // another filter, or without one, for this one.
+    let installed_fingerprint = pixi_utils::EnvironmentFingerprint::compute_with_ignored(
+        binary_records.iter().map(|arc| arc.as_ref()),
+        spec.ignore_packages.as_ref().unwrap_or(&HashSet::new()),
+    );
 
     // Cross-process install lock, held across the recheck + install +
     // write. Periodic warn so a long wait on a peer is visible.

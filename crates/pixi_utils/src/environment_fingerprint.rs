@@ -8,12 +8,13 @@
 //! lock-free peek for read-only consumers.
 
 use std::{
+    collections::HashSet,
     fmt,
     hash::{Hash, Hasher},
     path::Path,
 };
 
-use rattler_conda_types::RepoDataRecord;
+use rattler_conda_types::{PackageName, RepoDataRecord};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -64,6 +65,30 @@ impl EnvironmentFingerprint {
         let s = format!("{:016x}", hasher.finish());
         debug_assert_eq!(s.len(), FINGERPRINT_WIDTH);
         EnvironmentFingerprint(s)
+    }
+
+    /// Compute the fingerprint of an install that leaves the `ignored`
+    /// packages untouched (`pixi install --skip/--only`). Ignored records
+    /// don't count, and the ignored names are folded in, so installs with
+    /// different filters, or without one, never share a fingerprint.
+    pub fn compute_with_ignored<'a>(
+        records: impl IntoIterator<Item = &'a RepoDataRecord>,
+        ignored: &HashSet<PackageName>,
+    ) -> Self {
+        let installed = Self::compute(
+            records
+                .into_iter()
+                .filter(|record| !ignored.contains(&record.package_record.name)),
+        );
+        if ignored.is_empty() {
+            return installed;
+        }
+        let mut ignored: Vec<&str> = ignored.iter().map(PackageName::as_normalized).collect();
+        ignored.sort_unstable();
+        let mut hasher = Xxh3::new();
+        installed.0.hash(&mut hasher);
+        ignored.hash(&mut hasher);
+        EnvironmentFingerprint(format!("{:016x}", hasher.finish()))
     }
 
     /// The underlying hex digest, for cache-key composition.
@@ -155,6 +180,24 @@ mod tests {
             EnvironmentFingerprint::compute([&old]),
             EnvironmentFingerprint::compute([&new]),
             "different package identities must not share an installation fingerprint",
+        );
+    }
+
+    /// An install that skipped `bar` may have left an old `bar` in the prefix,
+    /// so a later unfiltered install without `bar` must not match it.
+    #[test]
+    fn ignored_packages_are_part_of_the_fingerprint() {
+        let foo = record("foo", "1.0.0");
+        let bar = record("bar", "1.0.0");
+        let ignored = HashSet::from([bar.package_record.name.clone()]);
+
+        assert_ne!(
+            EnvironmentFingerprint::compute_with_ignored([&foo, &bar], &ignored),
+            EnvironmentFingerprint::compute([&foo]),
+        );
+        assert_eq!(
+            EnvironmentFingerprint::compute_with_ignored([&foo, &bar], &HashSet::new()),
+            EnvironmentFingerprint::compute([&foo, &bar]),
         );
     }
 
