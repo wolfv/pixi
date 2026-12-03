@@ -164,7 +164,19 @@ impl CondaEnvFile {
             parse_dependencies(self.dependencies().clone())?;
 
         channels.extend(extra_channels);
-        let mut channels: Vec<_> = channels.into_iter().unique().collect();
+        // Channels picked up from `channel::package` specs are URLs, while the
+        // `channels` list usually holds names, so compare the resolved URLs and
+        // keep the form that appears first
+        let channel_config = config.global_channel_config();
+        let mut channels: Vec<_> = channels
+            .into_iter()
+            .unique_by(|channel| {
+                channel
+                    .clone()
+                    .into_base_url(channel_config)
+                    .map_or_else(|_| channel.to_string(), |url| url.to_string())
+            })
+            .collect();
         if channels.is_empty() {
             channels = config.default_channels();
         }
@@ -291,13 +303,6 @@ mod tests {
                 NamedChannelOrUrl::from_str("https://custom-server.com/channel").unwrap(),
                 NamedChannelOrUrl::from_str(
                     Channel::from_str("pytorch", &channel_config)
-                        .unwrap()
-                        .base_url
-                        .as_str()
-                )
-                .unwrap(),
-                NamedChannelOrUrl::from_str(
-                    Channel::from_str("conda-forge", &channel_config)
                         .unwrap()
                         .base_url
                         .as_str()
