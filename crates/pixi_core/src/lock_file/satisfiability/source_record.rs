@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use itertools::Itertools;
 use pixi_command_dispatcher::{
     CommandDispatcherError,
     build::{
@@ -303,8 +304,11 @@ fn verify_locked_run_deps_against_backend(
                 .map_err(|err| spec_unsat(name, &err))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    diff_dep_sequences(record.depends(), &expected_depends)
-        .map_err(|diff| diff.into_unsat(record.name(), SourceRunDepKind::RunDepends))?;
+    diff_dep_sequences(
+        &dedup_specs(record.depends()),
+        &dedup_specs(&expected_depends),
+    )
+    .map_err(|diff| diff.into_unsat(record.name(), SourceRunDepKind::RunDepends))?;
 
     let expected_constrains = assembled
         .constraints
@@ -318,8 +322,11 @@ fn verify_locked_run_deps_against_backend(
                 .map_err(|err| spec_unsat(name, &err))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    diff_dep_sequences(record.constrains(), &expected_constrains)
-        .map_err(|diff| diff.into_unsat(record.name(), SourceRunDepKind::RunConstrains))?;
+    diff_dep_sequences(
+        &dedup_specs(record.constrains()),
+        &dedup_specs(&expected_constrains),
+    )
+    .map_err(|diff| diff.into_unsat(record.name(), SourceRunDepKind::RunConstrains))?;
 
     // Verify the extra groups the backend declares still match what the lock
     // file carries. Mirror the solve-path
@@ -545,6 +552,14 @@ fn collect_direct_run_exports(
         out.push((name.clone(), pixi_re));
     }
     out
+}
+
+/// Removes repeated specs, keeping the first occurrence. Run dependencies and
+/// constraints are written to the lock file without duplicates (several build
+/// or host packages can run-export the same spec), but older lock files may
+/// still carry them, so both sides are compared without duplicates.
+fn dedup_specs(specs: &[String]) -> Vec<String> {
+    specs.iter().unique().cloned().collect()
 }
 
 /// Compare two `Vec<String>` as multisets. Order is not semantically
@@ -1790,6 +1805,42 @@ mod tests {
                 assert_eq!(removed, vec!["libstdcxx *".to_string()]);
             }
             other => panic!("expected RunDepends drift, got: {other}"),
+        }
+    }
+
+    /// Two build dependencies that strong-export the same spec yield it twice
+    /// in the reconstructed run dependencies. The lock file carries it once
+    /// (#6585), and lock files written before that carry it twice; both must
+    /// verify clean.
+    #[test]
+    fn verify_locked_run_deps_ignores_duplicate_run_exports() {
+        let compiler = |name: &str| {
+            UnresolvedPixiRecord::Binary(Arc::new(make_binary_record_with_run_exports(
+                name,
+                "11.4.0",
+                RunExportsJson {
+                    strong: vec!["libgcc-ng >=12".to_string()],
+                    ..Default::default()
+                },
+            )))
+        };
+        let output = make_conda_output(
+            "pkg",
+            vec![
+                binary_dep("gcc_linux-64", ""),
+                binary_dep("gxx_linux-64", ""),
+            ],
+        );
+
+        for locked_depends in [
+            vec!["libgcc-ng >=12".to_string()],
+            vec!["libgcc-ng >=12".to_string(), "libgcc-ng >=12".to_string()],
+        ] {
+            let mut record = make_full_source_record("pkg", locked_depends, Vec::new());
+            record.build_packages = vec![compiler("gcc_linux-64"), compiler("gxx_linux-64")];
+
+            let result = verify_locked_run_deps_against_backend(&record, &output, &CHANNEL_CONFIG);
+            assert!(result.is_ok(), "expected no drift: {result:?}");
         }
     }
 

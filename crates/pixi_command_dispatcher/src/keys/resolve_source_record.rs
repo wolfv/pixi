@@ -365,6 +365,8 @@ async fn assemble_source_record_inner(
         })
         .collect::<Result<Vec<_>, SourceRecordError>>()?;
     depends.sort_unstable();
+    // Several build or host packages can run-export the same spec
+    depends.dedup();
 
     let mut constrains = run_dependencies
         .constraints
@@ -378,6 +380,7 @@ async fn assemble_source_record_inner(
         })
         .collect::<Result<Vec<_>, SourceRecordError>>()?;
     constrains.sort_unstable();
+    constrains.dedup();
 
     let run_exports_pixi =
         PixiRunExports::try_from_protocol(&output.run_exports, &compatibility_map)
