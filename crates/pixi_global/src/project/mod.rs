@@ -1561,6 +1561,14 @@ impl Project {
             })
             .collect_vec();
 
+        // Executables that are already exposed, possibly under a custom exposed
+        // name, must not get an additional mapping that uses the executable name
+        let already_exposed: HashSet<String> = environment
+            .exposed
+            .iter()
+            .map(|mapping| mapping.executable_name().to_string())
+            .collect();
+
         // Removed the removable exposed names from the manifest
         for exposed_name in &to_remove {
             self.manifest.remove_exposed_name(env_name, exposed_name)?;
@@ -1574,7 +1582,8 @@ impl Project {
                 let executable_names = execs_direct_deps
                     .into_iter()
                     .flat_map(|(_, executables)| executables)
-                    .map(|executable| executable.name);
+                    .map(|executable| executable.name)
+                    .filter(|name| !already_exposed.contains(name));
                 for executable_name in executable_names {
                     let mapping = Mapping::new(
                         ExposedName::from_str(&executable_name)?,
@@ -1597,7 +1606,8 @@ impl Project {
                         }
                     })
                     .flatten()
-                    .map(|executable| executable.name);
+                    .map(|executable| executable.name)
+                    .filter(|name| !already_exposed.contains(name));
 
                 for executable_name in executable_names {
                     let mapping = Mapping::new(

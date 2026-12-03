@@ -2229,6 +2229,41 @@ def test_auto_self_expose(pixi: Path, tmp_path: Path, non_self_expose_channel_1:
     assert jupyter.is_file()
 
 
+def test_update_custom_exposed_name_doesnt_collide(
+    pixi: Path, tmp_path: Path, non_self_expose_channel_1: str
+) -> None:
+    env = {"PIXI_HOME": str(tmp_path)}
+
+    verify_cli_command(
+        [pixi, "global", "install", "--channel", non_self_expose_channel_1, "jupyter"],
+        env=env,
+    )
+    verify_cli_command(
+        [
+            pixi,
+            "global",
+            "install",
+            "--channel",
+            non_self_expose_channel_1,
+            "--environment",
+            "custom",
+            "--expose",
+            "jupyter-custom=jupyter",
+            "jupyter",
+        ],
+        env=env,
+    )
+
+    # The executable is already exposed under a custom name, so updating must
+    # not add a second `jupyter` mapping that collides with the other environment
+    verify_cli_command([pixi, "global", "update", "custom"], env=env)
+
+    manifest = tomli.loads(tmp_path.joinpath("manifests", "pixi-global.toml").read_text())
+    assert manifest["envs"]["custom"]["exposed"] == {"jupyter-custom": "jupyter"}
+    assert tmp_path.joinpath("bin", exec_extension("jupyter")).is_file()
+    assert tmp_path.joinpath("bin", exec_extension("jupyter-custom")).is_file()
+
+
 def test_add(pixi: Path, tmp_path: Path, dummy_channel_1: str) -> None:
     env = {"PIXI_HOME": str(tmp_path)}
 
