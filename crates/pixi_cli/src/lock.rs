@@ -103,6 +103,10 @@ pub async fn execute(args: Args) -> miette::Result<()> {
     // created for the solve.
     // Use the silent version here since update_lock_file() will display the warning.
     let original_lock_file = workspace.load_lock_file().await?.into_lock_file_or_empty();
+    // The lock file as it is on disk, to tell whether the update changes it.
+    let original_lock_file_contents = workspace
+        .persistent_lock_file_path()
+        .and_then(|path| fs_err::read_to_string(path).ok());
     let progress = pixi_reporters::TopLevelProgress::from_global();
     // Scoped so the bars are cleared before the diff or the JSON is printed.
     let clear_progress = pixi_reporters::TopLevelProgress::clear_when_done(Some(&progress));
@@ -129,6 +133,16 @@ pub async fn execute(args: Args) -> miette::Result<()> {
 
     warn_unmatched_constraints(&workspace, &lock_file);
 
+    // A re-solve can reproduce the lock file byte for byte, so `lock_updated`
+    // alone doesn't mean the file changed. Compare the rendered result with the
+    // file on disk instead of the package diff, which misses metadata-only
+    // changes such as renamed platforms.
+    let lock_file_changed = lock_updated
+        && match (&original_lock_file_contents, lock_file.render_to_string()) {
+            (Some(original), Ok(rendered)) => *original != rendered,
+            _ => true,
+        };
+
     // Determine the diff between the old and new lock file.
     let diff = LockFileDiff::from_lock_files(&original_lock_file, &lock_file);
 
@@ -139,7 +153,7 @@ pub async fn execute(args: Args) -> miette::Result<()> {
         let json = serde_json::to_string_pretty(&json_diff).expect("failed to convert to json");
         println!("{json}");
     } else if read_only {
-        if lock_updated {
+        if lock_file_changed {
             let prefix = if args.dry_run { "Dry-run: " } else { "" };
             eprintln!(
                 "{}{prefix}lock file would be updated (not written to disk)",
@@ -159,7 +173,7 @@ pub async fn execute(args: Args) -> miette::Result<()> {
                 console::style(console::Emoji("i ", "i ")).blue()
             );
         }
-    } else if lock_updated {
+    } else if lock_file_changed {
         eprintln!(
             "{}Updated lock file",
             console::style(console::Emoji("✔ ", "")).green()
@@ -174,7 +188,7 @@ pub async fn execute(args: Args) -> miette::Result<()> {
         );
     }
 
-    if args.check && lock_updated {
+    if args.check && lock_file_changed {
         miette::bail!("lock file not up-to-date with the workspace");
     }
 

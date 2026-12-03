@@ -24,6 +24,7 @@ def write_workspace(
     run_dependencies: dict[str, Any],
     platforms: list[str] = PLATFORMS,
     build_variants: dict[str, list[str]] | None = None,
+    host_dependencies: dict[str, Any] | None = None,
 ) -> Path:
     """Write a workspace manifest with a source package using `pixi-build-cmake`."""
     workspace: dict[str, Any] = {
@@ -49,6 +50,8 @@ def write_workspace(
             "run-dependencies": run_dependencies,
         },
     }
+    if host_dependencies is not None:
+        manifest["package"]["host-dependencies"] = host_dependencies
     manifest_path = workspace_dir.joinpath("pixi.toml")
     manifest_path.write_text(tomli_w.dumps(manifest))
     return manifest_path
@@ -151,4 +154,41 @@ def test_invalid_conditional_expression(
         [pixi, "lock", "--manifest-path", manifest_path],
         expected_exit_code=ExitCode.FAILURE,
         stderr_contains="invalid selector expression `host_platform ==`",
+    )
+
+
+@pytest.mark.slow
+def test_lock_resolve_without_changes_reports_up_to_date(
+    pixi: Path, tmp_pixi_workspace: Path, target_specific_channel_1: str
+) -> None:
+    """Regression test for https://github.com/prefix-dev/pixi/issues/6586: a
+    re-solve that reproduces the lock file byte for byte must not report an
+    update, and `--check` must pass.
+
+    A `when` condition on a host dependency currently makes every `pixi lock`
+    re-solve (https://github.com/prefix-dev/pixi/issues/7486), which yields the
+    same lock file each time.
+    """
+    manifest_path = write_workspace(
+        tmp_pixi_workspace,
+        target_specific_channel_1,
+        {},
+        platforms=["linux-64", "osx-arm64"],
+        host_dependencies={"package-unix": {"version": "*", "when": "__linux"}},
+    )
+    flags: list[str | Path] = ["--manifest-path", manifest_path]
+    lock_file = tmp_pixi_workspace / "pixi.lock"
+
+    verify_cli_command([pixi, "lock", *flags], stderr_contains="Updated lock file")
+    original_lock_content = lock_file.read_text()
+
+    verify_cli_command(
+        [pixi, "lock", *flags],
+        stderr_contains="Lock-file was already up-to-date",
+        stderr_excludes="Updated lock file",
+    )
+    assert lock_file.read_text() == original_lock_content
+    verify_cli_command(
+        [pixi, "lock", "--check", *flags],
+        stderr_contains="Lock-file was already up-to-date",
     )
