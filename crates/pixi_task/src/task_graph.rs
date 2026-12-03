@@ -552,7 +552,65 @@ impl<'p> TaskGraph<'p> {
             next_node_to_visit += 1;
         }
 
-        Ok(Self { project, nodes })
+        let graph = Self { project, nodes };
+        graph.check_for_cycles()?;
+        Ok(graph)
+    }
+
+    /// Returns an error if the `depends-on` relations in the graph form a
+    /// cycle, naming the tasks along the cycle.
+    fn check_for_cycles(&self) -> Result<(), TaskGraphError> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum VisitState {
+            NotVisited,
+            InProgress,
+            Done,
+        }
+
+        let mut states = vec![VisitState::NotVisited; self.nodes.len()];
+        let mut path = Vec::new();
+        for i in 0..self.nodes.len() {
+            visit(TaskId(i), &self.nodes, &mut states, &mut path)?;
+        }
+        return Ok(());
+
+        fn visit(
+            id: TaskId,
+            nodes: &[TaskNode<'_>],
+            states: &mut [VisitState],
+            path: &mut Vec<TaskId>,
+        ) -> Result<(), TaskGraphError> {
+            match states[id.0] {
+                VisitState::Done => return Ok(()),
+                VisitState::InProgress => {
+                    let start = path
+                        .iter()
+                        .position(|&path_id| path_id == id)
+                        .expect("a task in progress is on the current path");
+                    let cycle = path[start..]
+                        .iter()
+                        .chain(std::iter::once(&id))
+                        .map(|&cycle_id| {
+                            nodes[cycle_id.0]
+                                .name
+                                .as_ref()
+                                .map_or_else(|| "CUSTOM COMMAND".to_string(), |n| n.to_string())
+                        })
+                        .collect();
+                    return Err(TaskGraphError::DependencyCycle(cycle));
+                }
+                VisitState::NotVisited => {}
+            }
+
+            states[id.0] = VisitState::InProgress;
+            path.push(id);
+            for dependency in nodes[id.0].dependencies.iter() {
+                visit(dependency.task_id(), nodes, states, path)?;
+            }
+            path.pop();
+            states[id.0] = VisitState::Done;
+            Ok(())
+        }
     }
 
     fn merge_args(
@@ -754,6 +812,10 @@ pub enum TaskGraphError {
 
     #[error(transparent)]
     InvalidArgValue(#[from] InvalidArgValueError),
+
+    #[error("task dependency cycle: {}", .0.join(" -> "))]
+    #[diagnostic(help("remove one of the `depends-on` entries to break the cycle"))]
+    DependencyCycle(Vec<String>),
 }
 
 #[cfg(test)]
@@ -991,12 +1053,13 @@ mod test {
         top = { cmd = "echo top", depends-on = ["task1", "task2"] }
     "#;
         let run_args = &["top"];
-        let commands = TaskGraphTest::new(workspace_str, run_args)
-            .commands_in_order()
+        let error = TaskGraphTest::new(workspace_str, run_args)
+            .expect_error()
             .await;
+        assert_matches!(error, TaskGraphError::DependencyCycle(_));
         assert_eq!(
-            commands,
-            vec!["echo root", "echo task1", "echo task2", "echo top"]
+            error.to_string(),
+            "task dependency cycle: task1 -> root -> task1"
         );
     }
 
@@ -1015,7 +1078,7 @@ mod test {
         top = { cmd = "echo top", depends-on = ["task1", "task2"] }
 
         [target.linux-64.tasks]
-        root = { cmd = "echo linux", depends-on = ["task1"] }
+        root = { cmd = "echo linux" }
     "#;
         let run_args = &["top"];
 
