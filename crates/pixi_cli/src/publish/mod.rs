@@ -1432,7 +1432,7 @@ async fn upload_to_anaconda(
     package_paths: &[PathBuf],
     ctx: &PublishContext,
 ) -> miette::Result<()> {
-    use rattler_upload::upload::opt::{AnacondaData, ForceOverwrite};
+    use rattler_upload::upload::opt::{AnacondaData, ForceOverwrite, SkipExisting};
     use rattler_upload::upload::upload_package_to_anaconda;
 
     tracing::info!("Uploading packages to Anaconda.org: {}", url);
@@ -1481,7 +1481,8 @@ async fn upload_to_anaconda(
         None,
         None,
         ForceOverwrite(ctx.force),
-    );
+    )
+    .with_skip_existing(SkipExisting(ctx.skip_existing));
 
     upload_package_to_anaconda(&ctx.auth_storage, &package_paths.to_vec(), anaconda_data)
         .await
@@ -1494,7 +1495,7 @@ async fn upload_to_cloudsmith(
     package_paths: &[PathBuf],
     ctx: &PublishContext,
 ) -> miette::Result<()> {
-    use rattler_upload::upload::opt::CloudsmithData;
+    use rattler_upload::upload::opt::{CloudsmithData, SkipExisting};
     use rattler_upload::upload::upload_package_to_cloudsmith;
 
     tracing::info!("Uploading packages to Cloudsmith: {}", url);
@@ -1527,7 +1528,8 @@ async fn upload_to_cloudsmith(
         .transpose()
         .into_diagnostic()
         .context("Failed to parse CLOUDSMITH_API_URL")?;
-    let cloudsmith_data = CloudsmithData::new(owner, repo, api_key, api_url);
+    let cloudsmith_data = CloudsmithData::new(owner, repo, api_key, api_url)
+        .with_skip_existing(SkipExisting(ctx.skip_existing));
 
     upload_package_to_cloudsmith(&ctx.auth_storage, &package_paths.to_vec(), cloudsmith_data)
         .await
@@ -1541,7 +1543,7 @@ async fn upload_to_quetz(
     package_paths: &[PathBuf],
     ctx: &PublishContext,
 ) -> miette::Result<()> {
-    use rattler_upload::upload::opt::{ForceOverwrite, QuetzData};
+    use rattler_upload::upload::opt::{ForceOverwrite, QuetzData, SkipExisting};
     use rattler_upload::upload::upload_package_to_quetz;
 
     tracing::info!("Uploading packages to Quetz: {}", url);
@@ -1555,7 +1557,8 @@ async fn upload_to_quetz(
     let mut server_url = rewrite_scheme_to_https(url, "quetz")?;
     server_url.set_path("");
 
-    let quetz_data = QuetzData::new(server_url, channel, None, ForceOverwrite(ctx.force));
+    let quetz_data = QuetzData::new(server_url, channel, None, ForceOverwrite(ctx.force))
+        .with_skip_existing(SkipExisting(ctx.skip_existing));
 
     upload_package_to_quetz(&ctx.auth_storage, &package_paths.to_vec(), quetz_data).await
 }
@@ -1598,13 +1601,14 @@ async fn upload_to_artifactory(
     package_paths: &[PathBuf],
     ctx: &PublishContext,
 ) -> miette::Result<()> {
-    use rattler_upload::upload::opt::ArtifactoryData;
+    use rattler_upload::upload::opt::{ArtifactoryData, SkipExisting};
     use rattler_upload::upload::upload_package_to_artifactory;
 
     tracing::info!("Uploading packages to Artifactory: {}", url);
 
     let (server_url, channel) = artifactory_server_and_channel(url)?;
-    let artifactory_data = ArtifactoryData::new(server_url, channel);
+    let artifactory_data = ArtifactoryData::new(server_url, channel)
+        .with_skip_existing(SkipExisting(ctx.skip_existing));
 
     upload_package_to_artifactory(&ctx.auth_storage, &package_paths.to_vec(), artifactory_data)
         .await
@@ -1692,7 +1696,7 @@ async fn upload_to_s3(
             url.clone(),
             None,
             ForceOverwrite(ctx.force),
-            SkipExisting(false),
+            SkipExisting(ctx.skip_existing),
         ),
     )
     .await?;
@@ -2176,5 +2180,72 @@ mod tests {
         let url = Url::parse("https://example.com/conda_dev").unwrap();
         let rewritten = rewrite_scheme_to_https(&url, "artifactory").unwrap();
         assert_eq!(rewritten, url);
+    }
+
+    /// Serves `409 Conflict` to every request, like a Quetz server that
+    /// already has the uploaded package.
+    fn spawn_conflict_server() -> Url {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                // Read the whole (chunked) upload before answering, so the
+                // client doesn't see a reset connection.
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.ends_with(b"0\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        Url::parse(&format!("http://{address}/test-channel")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn quetz_upload_honours_skip_existing() {
+        use rattler_networking::{
+            Authentication, authentication_storage::backends::memory::MemoryStorage,
+        };
+
+        let url = spawn_conflict_server();
+        let mut auth_storage = AuthenticationStorage::empty();
+        auth_storage.add_backend(Arc::new(MemoryStorage::new()));
+        auth_storage
+            .store(
+                "127.0.0.1",
+                &Authentication::CondaToken("test-token".to_string()),
+            )
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("foo-1.0-0.conda");
+        fs_err::write(&package, b"not a real package").unwrap();
+
+        let ctx = |skip_existing| PublishContext {
+            s3_options: HashMap::new(),
+            auth_storage: auth_storage.clone(),
+            force: false,
+            skip_existing,
+            generate_attestation: false,
+            offline: false,
+            index_config: IndexConfig::default(),
+        };
+
+        upload_to_quetz(&url, std::slice::from_ref(&package), &ctx(true))
+            .await
+            .unwrap();
+        assert!(
+            upload_to_quetz(&url, std::slice::from_ref(&package), &ctx(false))
+                .await
+                .is_err()
+        );
     }
 }
