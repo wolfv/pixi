@@ -283,14 +283,16 @@ pub fn pixi_home() -> Option<PathBuf> {
 /// - If that is not set, the default cache directory of
 ///   [`rattler::default_cache_dir`] is used.
 pub fn get_cache_dir() -> Result<PathBuf, CacheDirError> {
-    resolve_cache_root(&GLOBAL_CACHE_CONFIG)
-        .map(|(path, _)| path)
-        .ok_or(CacheDirError)
+    resolve_cache_root(&GLOBAL_CACHE_CONFIG).map(|(path, _)| path)
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
-#[error("could not determine default cache directory")]
-pub struct CacheDirError;
+pub enum CacheDirError {
+    #[error("could not determine default cache directory")]
+    NotFound,
+    #[error("`{var}` must be an absolute path, got: {}", path.display())]
+    NotAbsolute { var: &'static str, path: PathBuf },
+}
 
 /// A path in the config that cannot be used as configured.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -712,7 +714,7 @@ fn resolve_cache_kind_dir(
         return Ok(p.to_path_buf());
     }
 
-    let (base, source) = resolve_cache_root(cache_cfg).ok_or(CacheDirError)?;
+    let (base, source) = resolve_cache_root(cache_cfg)?;
     let pinned = matches!(source, CacheDirSource::UserPinned);
 
     let redirect_mode = env_netfs_redirect().unwrap_or(cache_cfg.netfs_redirect);
@@ -753,25 +755,28 @@ fn resolve_cache_kind_dir(
 
 /// Resolve the cache root, consulting (in order): `PIXI_CACHE_DIR`,
 /// `RATTLER_CACHE_DIR`, `[cache.root]` in config, XDG, rattler default.
-fn resolve_cache_root(cache_cfg: &CacheConfig) -> Option<(PathBuf, CacheDirSource)> {
-    if let Ok(dir) = std::env::var("PIXI_CACHE_DIR") {
-        return Some((PathBuf::from(dir), CacheDirSource::UserPinned));
-    }
-    if let Ok(dir) = std::env::var("RATTLER_CACHE_DIR") {
-        return Some((PathBuf::from(dir), CacheDirSource::UserPinned));
+fn resolve_cache_root(cache_cfg: &CacheConfig) -> Result<(PathBuf, CacheDirSource), CacheDirError> {
+    for var in ["PIXI_CACHE_DIR", "RATTLER_CACHE_DIR"] {
+        if let Ok(dir) = std::env::var(var) {
+            let path = PathBuf::from(dir);
+            if !path.is_absolute() {
+                return Err(CacheDirError::NotAbsolute { var, path });
+            }
+            return Ok((path, CacheDirSource::UserPinned));
+        }
     }
     if let Some(root) = &cache_cfg.root {
-        return Some((root.clone(), CacheDirSource::UserPinned));
+        return Ok((root.clone(), CacheDirSource::UserPinned));
     }
     if let Some(xdg) = dirs::cache_dir()
         .map(|d| d.join(consts::PIXI_DIR))
         .and_then(|d| d.exists().then_some(d))
     {
-        return Some((xdg, CacheDirSource::Default));
+        return Ok((xdg, CacheDirSource::Default));
     }
     rattler::default_cache_dir()
-        .ok()
         .map(|p| (p, CacheDirSource::Default))
+        .map_err(|_| CacheDirError::NotFound)
 }
 
 #[derive(Parser, Debug, Default, Clone)]
@@ -5024,13 +5029,28 @@ UNUSED = "unused"
         let _guard = NETFS_ENV_LOCK.lock().unwrap();
         // Even with force-redirect set, an explicit user pin must win.
         let _force = ScopedEnv::set("PIXI_FORCE_NETFS_REDIRECT", "1");
-        let _pin = ScopedEnv::set("PIXI_CACHE_DIR", "/some/user/path");
+        let pinned = std::env::temp_dir().join("some-user-path");
+        let _pin = ScopedEnv::set("PIXI_CACHE_DIR", pinned.to_str().unwrap());
         let _rattler = ScopedEnv::unset("RATTLER_CACHE_DIR");
 
         let got = Config::default()
             .cache_dir_for(CacheKind::PypiMapping)
             .unwrap();
-        assert_eq!(got, PathBuf::from("/some/user/path/conda-pypi-mapping"));
+        assert_eq!(got, pinned.join("conda-pypi-mapping"));
+    }
+
+    #[test]
+    fn relative_cache_dir_env_var_is_an_error() {
+        let _guard = NETFS_ENV_LOCK.lock().unwrap();
+        let _cache = ScopedEnv::unset("PIXI_CACHE_DIR");
+        let _rattler = ScopedEnv::set("RATTLER_CACHE_DIR", ".pixi_cache/");
+        let err = Config::default()
+            .cache_dir_for(CacheKind::CondaPackages)
+            .unwrap_err();
+        insta::assert_snapshot!(err, @"`RATTLER_CACHE_DIR` must be an absolute path, got: .pixi_cache/");
+
+        let _cache = ScopedEnv::set("PIXI_CACHE_DIR", "relative/cache");
+        insta::assert_snapshot!(get_cache_dir().unwrap_err(), @"`PIXI_CACHE_DIR` must be an absolute path, got: relative/cache");
     }
 
     #[test]
@@ -5297,7 +5317,8 @@ UNUSED = "unused"
         let _guard = NETFS_ENV_LOCK.lock().unwrap();
         let _force = ScopedEnv::unset("PIXI_FORCE_NETFS_REDIRECT");
         let _disable = ScopedEnv::unset("PIXI_DISABLE_NETFS_REDIRECT");
-        let _cache = ScopedEnv::set("PIXI_CACHE_DIR", "/pinned/root");
+        let pinned = std::env::temp_dir().join("pinned-root");
+        let _cache = ScopedEnv::set("PIXI_CACHE_DIR", pinned.to_str().unwrap());
         let _rattler = ScopedEnv::unset("RATTLER_CACHE_DIR");
         let _env = ScopedEnv::set("PIXI_CACHE_REPODATA_DIR", "/from/env/repodata");
 
@@ -5311,7 +5332,7 @@ UNUSED = "unused"
         let got_wheels = Config::default()
             .cache_dir_for(CacheKind::PypiWheels)
             .unwrap();
-        assert!(got_wheels.starts_with("/pinned/root"));
+        assert!(got_wheels.starts_with(&pinned));
         assert!(!got_wheels.starts_with("/from/env"));
     }
 
